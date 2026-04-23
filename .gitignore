@@ -1,0 +1,12 @@
+# Binaries
+bin/
+*.exe
+*.test
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/
