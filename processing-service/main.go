@@ -11,7 +11,7 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-// 1. Define the structures to match your diagram
+// IncomingEvent represents the raw message from Kafka
 type IncomingEvent struct {
 	EventID   string `json:"eventId"`
 	UserID    int    `json:"userId"`
@@ -20,16 +20,26 @@ type IncomingEvent struct {
 	Location  string `json:"location"`
 }
 
+// UserInfo represents the data returned from the User Service
 type UserInfo struct {
-	UserID int    `json:"userId"`
-	Name   string `json:"name"`
-	Email  string `json:"email"`
-	Role   string `json:"role"`
+	UserID   int    `json:"userId"`
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Role     string `json:"role"`
+	Location string `json:"location"`
 }
 
 type EnrichedEvent struct {
-	IncomingEvent
-	User UserInfo `json:"user"`
+	EventID   string `json:"eventId"`
+	Action    string `json:"action"`
+	Timestamp string `json:"timestamp"`
+	Location  string `json:"location"`
+	User      struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		Email    string `json:"email"`
+		Location string `json:"location"`
+	} `json:"user"`
 }
 
 func main() {
@@ -50,80 +60,87 @@ func main() {
 	fmt.Println("Processing Service Started... Waiting for Kafka messages.")
 
 	for {
-		// Read message from Kafka
 		m, err := reader.ReadMessage(context.Background())
 		if err != nil {
+			fmt.Printf("Error reading message: %v\n", err)
 			break
 		}
 
-		var event IncomingEvent
-		json.Unmarshal(m.Value, &event)
-
-		fmt.Printf("Received Event: %s from User: %d\n", event.Action, event.UserID)
-
-		// 4. CALL USER SERVICE WITH 3 RETRIES
-		userData, err := fetchUserWithRetry(event.UserID)
-		if err != nil {
-			fmt.Println("Failed to fetch user after 3 retries:", err)
+		var rawEvent IncomingEvent
+		if err := json.Unmarshal(m.Value, &rawEvent); err != nil {
+			fmt.Printf("Error unmarshaling: %v\n", err)
 			continue
 		}
 
-		// 5. Combine data
-		finalData := EnrichedEvent{
-			IncomingEvent: event,
-			User:          userData,
+		fmt.Printf("Received Event: %s from User: %d\n", rawEvent.Action, rawEvent.UserID)
+
+		// 4. CALL USER SERVICE WITH RETRY LOGIC
+		userData, err := fetchUserWithRetry(rawEvent.UserID)
+		if err != nil {
+			fmt.Printf("Failed to enrich event %s: %v\n", rawEvent.EventID, err)
+			continue
 		}
 
-		// 6. Push to second Kafka topic
+		// 5. Enrich data
+		finalData := EnrichedEvent{
+			EventID:   rawEvent.EventID,
+			Action:    rawEvent.Action,
+			Timestamp: rawEvent.Timestamp,
+			Location:  rawEvent.Location,
+		}
+
+		finalData.User.ID = fmt.Sprintf("u%d", userData.UserID)
+		finalData.User.Name = userData.Name
+		finalData.User.Email = userData.Email
+		finalData.User.Location = rawEvent.Location
+
+		// 6. Push to enriched-events Kafka topic
 		payload, _ := json.Marshal(finalData)
-		writer.WriteMessages(context.Background(), kafka.Message{Value: payload})
-		fmt.Println("Successfully enriched and sent to Kafka!")
+		err = writer.WriteMessages(context.Background(), kafka.Message{Value: payload})
+		if err != nil {
+			fmt.Printf("Error writing to Kafka: %v\n", err)
+		} else {
+			fmt.Println("Successfully enriched and sent to Kafka!")
+		}
 	}
 }
 
 func fetchUserWithRetry(userID int) (UserInfo, error) {
 	var user UserInfo
-	
-	// Settings based on the article's recommendations
 	maxAttempts := 3
-	initialDelay := 500 * time.Millisecond // Start with 500ms
-	
+	initialDelay := 500 * time.Millisecond
+
 	for i := 1; i <= maxAttempts; i++ {
 		url := fmt.Sprintf("http://localhost:8081/users/%d", userID)
 		resp, err := http.Get(url)
 
-		// 1. Check if the error is recoverable (e.g., network timeout or 5xx server error)
-		// If it's a 404 (Not Found), the article suggests NOT retrying because it's a permanent fail.
 		if err == nil {
 			defer resp.Body.Close()
-			
+
 			if resp.StatusCode == http.StatusOK {
 				body, _ := io.ReadAll(resp.Body)
 				json.Unmarshal(body, &user)
 				return user, nil
 			}
-			
-			// If status is 4xx (Client Error), don't retry, just return the error.
+
+			// If it's a 4xx error (except maybe 429), don't retry (Permanent failure)
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-				return user, fmt.Errorf("permanent error: status %d", resp.StatusCode)
+				return user, fmt.Errorf("client error: %d", resp.StatusCode)
 			}
 		}
 
-		// 2. Exponential Back-Off Logic
+		// Exponential Back-off: 500ms -> 1s -> 2s
 		if i < maxAttempts {
-			// Calculation: delay doubles each time (500ms -> 1s -> 2s)
-			delay := initialDelay * time.Duration(1<<(i-1)) 
-			
-			fmt.Printf("[Attempt %d] Temporary failure. Retrying in %v...\n", i, delay)
+			delay := initialDelay * time.Duration(1<<(i-1))
+			fmt.Printf("[Attempt %d] Service busy/down. Retrying in %v...\n", i, delay)
 			time.Sleep(delay)
 		} else {
-			fmt.Printf("[Attempt %d] Final attempt failed.\n", i)
 			if err != nil {
 				return user, err
 			}
-			return user, fmt.Errorf("service unavailable after %d attempts", maxAttempts)
+			return user, fmt.Errorf("failed after %d attempts", maxAttempts)
 		}
 	}
-	
-	return user, fmt.Errorf("unexpected retry exit")
+
+	return user, fmt.Errorf("unexpected error")
 }

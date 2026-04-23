@@ -7,10 +7,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Mock database matching your image values
+// Mock database
 var users = map[int]User{
 	1: {UserID: 1, Name: "john", Email: "joh@do.com", Role: "admin"},
-	4: {UserID: 4, Name: "Value 5", Email: "Value 6", Role: "user"},
+	4: {UserID: 4, Name: "emmy", Email: "emmy@gmail.com", Role: "user"},
+	7: {UserID: 7, Name: "michael", Email: "michael@gmail.com", Role: "user"},
+	10: {UserID: 10, Name: "sarah", Email: "sarah@gmail.com", Role: "user"},
+
 }
 
 func main() {

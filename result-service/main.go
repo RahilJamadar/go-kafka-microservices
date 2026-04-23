@@ -8,43 +8,44 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// The structure exactly matches the "enriched" output from the Processing Service
 type EnrichedResult struct {
-	EventID   string `json:"eventId"`
-	UserID    int    `json:"userId"`
-	Action    string `json:"action"`
-	Timestamp string `json:"timestamp"`
-	Location  string `json:"location"`
+	EventID   string `json:"eventId" bson:"eventid"`
+	UserID    string `json:"userId" bson:"userid"` 
+	Action    string `json:"action" bson:"action"`
+	Timestamp string `json:"timestamp" bson:"timestamp"`
+	Location  string `json:"location" bson:"location"`
 	User      struct {
-		Name  string `json:"name"`
-		Email string `json:"email"`
-		Role  string `json:"role"`
-	} `json:"user"`
+		ID       string `json:"id" bson:"id"` 
+		Name     string `json:"name" bson:"name"`
+		Email    string `json:"email" bson:"email"`
+		Location string `json:"location" bson:"location"` 
+	} `json:"user" bson:"user"`
 }
 
 func main() {
-	// 1. Setup MongoDB Connection
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://localhost:27017"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	collection := client.Database("result_db").Collection("events")
-	fmt.Println("Connected to MongoDB!")
+	
+	// Two separate collections
+	passCollection := client.Database("result_db").Collection("pass_result")
+	duplicateCollection := client.Database("result_db").Collection("duplicate")
+	
+	fmt.Println("Connected to MongoDB! Monitoring 'pass_result' and 'duplicate' tables.")
 
-	// 2. Setup Kafka Reader
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers: []string{"localhost:9092"},
 		Topic:   "enriched-events",
 		GroupID: "result-group",
 	})
-
-	fmt.Println("Result Service Started... Waiting for enriched messages.")
 
 	for {
 		m, err := reader.ReadMessage(context.Background())
@@ -59,12 +60,28 @@ func main() {
 			continue
 		}
 
-		// 3. Save to MongoDB
-		_, insertErr := collection.InsertOne(context.Background(), result)
-		if insertErr != nil {
-			log.Printf("error saving to DB: %v", insertErr)
+		// We search the 'pass_result' table for the same EventID
+		filter := bson.M{"eventid": result.EventID}
+		var existing EnrichedResult
+		
+		err = passCollection.FindOne(context.Background(), filter).Decode(&existing)
+
+		if err == mongo.ErrNoDocuments {
+			// CASE: PASS RESULT (First time seeing this event)
+			_, insertErr := passCollection.InsertOne(context.Background(), result)
+			if insertErr != nil {
+				log.Printf("Error saving to Pass Result: %v", insertErr)
+			} else {
+				fmt.Printf("✅ [PASS] Event %s saved to main table.\n", result.EventID)
+			}
 		} else {
-			fmt.Printf("Successfully saved event %s for user %s to database!\n", result.EventID, result.User.Name)
+			// CASE: DUPLICATE (EventID already exists)
+			_, insertErr := duplicateCollection.InsertOne(context.Background(), result)
+			if insertErr != nil {
+				log.Printf("Error saving to Duplicate: %v", insertErr)
+			} else {
+				fmt.Printf("[DUPLICATE] Event %s moved to duplicate table.\n", result.EventID)
+			}
 		}
 	}
 }
